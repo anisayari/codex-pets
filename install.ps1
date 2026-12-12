@@ -120,6 +120,77 @@ function Select-PetId {
   }
 }
 
+function Assert-PetFiles {
+  param([string]$Stage, [string]$PetId)
+  try {
+    $text = [IO.File]::ReadAllText((Join-Path $Stage 'pet.json'))
+    $info = $text | ConvertFrom-Json -ErrorAction Stop
+  } catch {
+    throw 'Invalid pet metadata.'
+  }
+  if (-not $text.TrimStart().StartsWith('{') -or $info.id -isnot [string] -or $info.id -cne $PetId -or
+      ($info.PSObject.Properties['spritesheetPath'] -and
+       ($info.spritesheetPath -isnot [string] -or $info.spritesheetPath -cne 'spritesheet.webp'))) {
+    throw 'Invalid pet metadata.'
+  }
+
+  # Check the RIFF size and first WebP chunk without decoding the image.
+  $stream = [IO.File]::OpenRead((Join-Path $Stage 'spritesheet.webp'))
+  try {
+    $header = New-Object byte[] 16
+    if ($stream.Length -lt 20 -or $stream.Read($header, 0, 16) -ne 16 -or
+        [Text.Encoding]::ASCII.GetString($header, 0, 4) -cne 'RIFF' -or
+        [Text.Encoding]::ASCII.GetString($header, 8, 8) -cnotin @('WEBPVP8 ', 'WEBPVP8L', 'WEBPVP8X') -or
+        ([BitConverter]::ToUInt32($header, 4) + 8) -ne $stream.Length) {
+      throw 'Invalid WebP container.'
+    }
+  } finally {
+    $stream.Dispose()
+  }
+}
+
+function Publish-PetFiles {
+  param([string]$Stage, [string]$Dest, [string[]]$Files)
+  # Resolve the PowerShell path before passing it to .NET file APIs.
+  $Dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dest)
+  $local = Join-Path $Dest ('.install-' + [Guid]::NewGuid().ToString('N'))
+  [IO.Directory]::CreateDirectory($local) | Out-Null
+  $keepBackups = $false
+  try {
+    foreach ($file in $Files) {
+      $target = Join-Path $Dest $file
+      [IO.File]::Copy((Join-Path $Stage $file), (Join-Path $local $file))
+      if ([IO.File]::Exists($target)) {
+        [IO.File]::Copy($target, (Join-Path $local "old-$file"))
+      }
+    }
+    try {
+      foreach ($file in $Files) {
+        Move-Item -LiteralPath (Join-Path $local $file) -Destination (Join-Path $Dest $file) -Force
+      }
+    } catch {
+      foreach ($file in $Files) {
+        $target = Join-Path $Dest $file
+        if ([IO.File]::Exists((Join-Path $local $file)) -and [IO.File]::Exists($target)) { continue }
+        $old = Join-Path $local "old-$file"
+        try {
+          if ([IO.File]::Exists($old)) {
+            [IO.File]::Copy($old, $target, $true)
+          } else {
+            [IO.File]::Delete($target)
+          }
+        } catch {
+          $keepBackups = $true
+        }
+      }
+      if ($keepBackups) { throw "Restore failed. Recovery files kept in $local" }
+      throw
+    }
+  } finally {
+    if (-not $keepBackups) { Remove-Item -LiteralPath $local -Recurse -Force }
+  }
+}
+
 function Install-Pet {
   param(
     $PetInfo,
@@ -153,10 +224,8 @@ function Install-Pet {
         throw "Empty file: $file"
       }
     }
-    New-Item -ItemType Directory -Force -Path $dest | Out-Null
-    foreach ($file in $files) {
-      Move-Item -LiteralPath (Join-Path $stage $file) -Destination (Join-Path $dest $file) -Force
-    }
+    Assert-PetFiles -Stage $stage -PetId $petId
+    Publish-PetFiles -Stage $stage -Dest $dest -Files $files
   } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force
   }

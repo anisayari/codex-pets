@@ -63,12 +63,20 @@ No localhost server or package manager is required. The installer:
 
 1. Reads `pets.json` from this repo.
 2. Downloads only the selected pet files.
-3. Copies them into your local Codex pets folder:
+3. Checks that the metadata matches the chosen id and that the WebP header
+   and declared size match the download. This does not decode the image or
+   verify the publisher.
+4. Copies them into your local Codex pets folder:
 
    - Windows: `%USERPROFILE%\.codex\pets\<pet-id>`
    - macOS/Linux: `~/.codex/pets/<pet-id>`
 
-4. You reload Codex and select the pet.
+5. You reload Codex and select the pet.
+
+If replacing a file fails, the installer tries to restore the previous pair
+and leaves unrelated files alone. If restoration fails too, it reports where
+it kept the backups. Each pet is updated separately, so a failed update
+during an all-pets install does not undo earlier successful updates.
 
 ## Add Another Pet
 
@@ -113,6 +121,7 @@ The same install commands will then be able to list and install the new pet.
 
 ## Test the installer offline
 
-Run `bash tests/install.sh` from a checkout. The tests use a temporary home
-and a local fixture registry. To install from a checkout instead of downloading
+Run `bash tests/install.sh` or `pwsh -NoProfile -File tests/install.ps1` from a checkout.
+The tests use a temporary home and a local fixture registry. To install from
+a checkout instead of downloading
 from GitHub, run `BASE_URL="file://$PWD" bash install.sh --all`.

@@ -138,6 +138,83 @@ choose_pet() {
   exit 1
 }
 
+valid_metadata() {
+  local file="$1" id="$2"
+  if command -v jq >/dev/null 2>&1; then
+    jq -es --arg id "$id" '
+      length == 1 and (.[0] | type == "object" and .id == $id
+        and (has("spritesheetPath") == false or .spritesheetPath == "spritesheet.webp"))
+    ' "$file" >/dev/null 2>&1
+  else
+    python3 - "$file" "$id" <<'PYTHON'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8-sig") as source:
+        pet = json.load(source)
+except (OSError, ValueError):
+    sys.exit(1)
+sys.exit(not (
+    isinstance(pet, dict) and pet.get("id") == sys.argv[2]
+    and pet.get("spritesheetPath", "spritesheet.webp") == "spritesheet.webp"
+))
+PYTHON
+  fi
+}
+
+valid_sheet() {
+  # Check the RIFF size and first WebP chunk without decoding the image.
+  local file="$1" size
+  local -a header
+  read -r -a header < <(LC_ALL=C od -An -N16 -tu1 "$file") || return 1
+  [[ ${#header[@]} == 16 && ${header[*]:0:4} == "82 73 70 70" &&
+     ${header[*]:8:7} == "87 69 66 80 86 80 56" && ${header[15]} =~ ^(32|76|88)$ ]] || return 1
+  size="$(wc -c < "$file")"
+  (( size >= 20 && size == 8 + header[4] + 256*header[5] + 65536*header[6] + 16777216*header[7] ))
+}
+
+# Keep staging and backups on the destination filesystem. Each move is a
+# rename, even when the download directory is on another volume.
+publish_pet() (
+  local dest="$1" stage file ready=0
+  mkdir -p -- "$dest"
+  stage="$(mktemp -d "$dest/.install-XXXXXXXX")"
+  cleanup_publish() {
+    local status=$? failed=0
+    trap - EXIT INT TERM HUP
+    if ((ready)); then
+      for file in spritesheet.webp pet.json; do
+        [[ ! -e "$stage/$file" ]] || continue
+        if [[ -f "$stage/old-$file" ]]; then
+          mv -f -- "$stage/old-$file" "$dest/$file" || failed=1
+        else
+          rm -f -- "$dest/$file" || failed=1
+        fi
+      done
+    fi
+    if ((failed)); then
+      echo "Restore failed. Recovery files kept in $stage" >&2
+      exit 1
+    fi
+    rm -rf -- "$stage"
+    exit "$status"
+  }
+  trap cleanup_publish EXIT
+  trap 'exit 1' INT TERM HUP
+  for file in spritesheet.webp pet.json; do
+    cp -- "$TMP_DIR/$file" "$stage/$file"
+    if [[ -f "$dest/$file" ]]; then
+      cp -p -- "$dest/$file" "$stage/old-$file"
+    fi
+  done
+  ready=1
+  for file in spritesheet.webp pet.json; do
+    mv -f -- "$stage/$file" "$dest/$file"
+  done
+  ready=0
+)
+
 install_pet() {
   local pet_id dest pet_url
   pet_id="$1"
@@ -155,7 +232,7 @@ install_pet() {
   fi
   local file
   for file in pet.json spritesheet.webp; do
-    if [[ -L "$dest/$file" || -d "$dest/$file" ]]; then
+    if [[ -L "$dest/$file" || ( -e "$dest/$file" && ! -f "$dest/$file" ) ]]; then
       echo "Unsafe destination: $dest/$file" >&2
       exit 1
     fi
@@ -163,10 +240,9 @@ install_pet() {
     [[ -s "$TMP_DIR/$file" ]] || { echo "Empty file: $file" >&2; exit 1; }
   done
 
-  mkdir -p -- "$dest"
-  for file in spritesheet.webp pet.json; do
-    mv -f -- "$TMP_DIR/$file" "$dest/$file"
-  done
+  valid_metadata "$TMP_DIR/pet.json" "$pet_id" || { echo "Invalid pet metadata." >&2; exit 1; }
+  valid_sheet "$TMP_DIR/spritesheet.webp" || { echo "Invalid WebP container." >&2; exit 1; }
+  publish_pet "$dest"
 
   echo "Installed Codex pet '$pet_id' to: $dest"
 }
