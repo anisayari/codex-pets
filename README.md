@@ -39,7 +39,7 @@ Install a specific pet:
 
 ### macOS / Linux
 
-Run this in a terminal:
+The Bash installer uses curl and either jq or Python 3 to read the registry. Run this in a terminal:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/anisayari/codex-pets/main/install.sh | bash
@@ -77,7 +77,11 @@ No localhost server or package manager is required. The installer:
    - `pets/<pet-id>/pet.json`
    - `pets/<pet-id>/spritesheet.webp`
 
-2. Add an entry to `pets.json`.
+2. Add a registry entry. Use a unique id starting with a letter or digit,
+   followed by up to 63 letters, digits, hyphens or underscores (ASCII).
+   Avoid reserved Windows device names such as CON. Both installers use the
+   two standard filenames under the matching pet folder. They download both
+   before replacing an installed version and reject symlink destinations.
 3. Push to `main`.
 
 The same install commands will then be able to list and install the new pet.
@@ -106,3 +110,9 @@ The same install commands will then be able to list and install the new pet.
 - This is an unofficial fan-made pet.
 - It is not affiliated with or endorsed by OpenAI, Codex, One Piece, Shueisha, Toei Animation, or Eiichiro Oda.
 - The installer only writes to your local Codex pets folder.
+
+## Test the installer offline
+
+Run `bash tests/install.sh` from a checkout. The tests use a temporary home
+and a local fixture registry. To install from a checkout instead of downloading
+from GitHub, run `BASE_URL="file://$PWD" bash install.sh --all`.

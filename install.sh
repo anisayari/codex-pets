@@ -18,14 +18,20 @@ while [[ "$#" -gt 0 ]]; do
       ALL=1
       ;;
     --pet)
+      [[ "$#" -gt 1 && -n "$2" ]] || { echo "Missing pet id" >&2; exit 2; }
       shift
       PET="${1:-}"
       ;;
     --pet=*)
       PET="${1#*=}"
+      [[ -n "$PET" ]] || { echo "Missing pet id" >&2; exit 2; }
       ;;
     --base-url=*)
       BASE_URL="${1#*=}"
+      ;;
+    -*)
+      echo "Unknown option: $1" >&2
+      exit 2
       ;;
     *)
       PET="$1"
@@ -40,9 +46,46 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 REGISTRY="$TMP_DIR/pets.json"
-curl -fsSL "$BASE_URL/pets.json" -o "$REGISTRY"
+download() {
+  curl -fsSL --connect-timeout 10 --max-time 120 -o "$2" -- "$1"
+}
 
-PET_IDS="$(sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$REGISTRY")"
+download "$BASE_URL/pets.json" "$REGISTRY"
+
+# Validate ids before passing them to a line-based shell loop.
+if command -v jq >/dev/null 2>&1; then
+  PET_IDS="$(jq -er '
+    .pets | if type == "array" then . else error("Invalid pets list") end
+    | map(.id | if type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\\z")
+                then . else error("Invalid pet id") end)
+    | if length == (unique_by(ascii_downcase) | length)
+      then .[] else error("Duplicate pet id") end
+  ' "$REGISTRY")"
+elif command -v python3 >/dev/null 2>&1; then
+  PET_IDS="$(python3 - "$REGISTRY" <<'PYTHON'
+import json
+import re
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    pets = json.load(source)["pets"]
+if not isinstance(pets, list):
+    sys.exit("Invalid pets list")
+seen = set()
+for pet in pets:
+    identifier = pet["id"]
+    if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", identifier):
+        sys.exit("Invalid pet id")
+    if identifier.lower() in seen:
+        sys.exit("Duplicate pet id")
+    seen.add(identifier.lower())
+    print(identifier)
+PYTHON
+)"
+else
+  echo "Install jq or Python 3 to read the pet registry." >&2
+  exit 1
+fi
 
 if [[ -z "$PET_IDS" ]]; then
   echo "No pets found in registry: $BASE_URL/pets.json" >&2
@@ -68,7 +111,10 @@ choose_pet() {
 
   show_pets >&2
   printf 'Choose a pet number or id: ' >&2
-  read -r choice
+  if ! read -r choice </dev/tty; then
+    echo "Use --pet <id> or --all for non-interactive installs." >&2
+    exit 2
+  fi
 
   if [[ "$choice" =~ ^[0-9]+$ ]]; then
     index=1
@@ -98,9 +144,29 @@ install_pet() {
   dest="$CODEX_DIR/pets/$pet_id"
   pet_url="$BASE_URL/pets/$pet_id"
 
-  mkdir -p "$dest"
-  curl -fsSL "$pet_url/pet.json" -o "$dest/pet.json"
-  curl -fsSL "$pet_url/spritesheet.webp" -o "$dest/spritesheet.webp"
+  if [[ ! "$pet_id" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] ||
+     ! grep -Fxq -- "$pet_id" <<< "$PET_IDS"; then
+    echo "Unknown pet id. Run with --list to see available pets." >&2
+    exit 2
+  fi
+  if [[ -L "$CODEX_DIR/pets" || -L "$dest" ]]; then
+    echo "Refusing to install through a symbolic link." >&2
+    exit 1
+  fi
+  local file
+  for file in pet.json spritesheet.webp; do
+    if [[ -L "$dest/$file" || -d "$dest/$file" ]]; then
+      echo "Unsafe destination: $dest/$file" >&2
+      exit 1
+    fi
+    download "$pet_url/$file" "$TMP_DIR/$file"
+    [[ -s "$TMP_DIR/$file" ]] || { echo "Empty file: $file" >&2; exit 1; }
+  done
+
+  mkdir -p -- "$dest"
+  for file in spritesheet.webp pet.json; do
+    mv -f -- "$TMP_DIR/$file" "$dest/$file"
+  done
 
   echo "Installed Codex pet '$pet_id' to: $dest"
 }

@@ -48,6 +48,18 @@ function Get-Pets {
     throw "The registry does not contain a pets list."
   }
 
+  if ($Registry.pets -isnot [array] -or $Registry.pets.Count -eq 0) {
+    throw "Expected a non-empty pets list."
+  }
+  $seen = @{}
+  foreach ($entry in $Registry.pets) {
+    $id = $entry.id
+    if ($id -isnot [string] -or $id -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z' -or
+        $id -match '\A(CON|AUX|PRN|NUL|COM[1-9]|LPT[1-9])\z' -or $seen.ContainsKey($id)) {
+      throw "Invalid or duplicate pet id."
+    }
+    $seen[$id] = $true
+  }
   return @($Registry.pets)
 }
 
@@ -116,21 +128,37 @@ function Install-Pet {
   )
 
   $petId = [string]$PetInfo.id
-  if ([string]::IsNullOrWhiteSpace($petId)) {
-    throw "Registry entry is missing a pet id."
+  $petsRoot = Join-Path $CodexHome "pets"
+  $dest = Join-Path $petsRoot $petId
+  $files = @("spritesheet.webp", "pet.json")
+  foreach ($item in @($petsRoot, $dest, (Join-Path $dest $files[0]), (Join-Path $dest $files[1]))) {
+    $existing = Get-Item -LiteralPath $item -Force -ErrorAction SilentlyContinue
+    if ($existing -and ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw "Refusing to install through a symbolic link or junction."
+    }
   }
 
-  $petPath = if ($PetInfo.path) { [string]$PetInfo.path } else { "pets/$petId" }
-  $files = if ($PetInfo.files) { @($PetInfo.files) } else { @("pet.json", "spritesheet.webp") }
-
-  $dest = Join-Path $CodexHome "pets\$petId"
-  New-Item -ItemType Directory -Force -Path $dest | Out-Null
-
-  foreach ($file in $files) {
-    $fileName = Split-Path -Leaf $file
-    $uri = "$RawBaseUrl/$petPath/$file"
-    $outFile = Join-Path $dest $fileName
-    Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $outFile
+  # Both platforms install the same two known files. Registry fields cannot
+  # override the output names or redirect a request to an arbitrary path.
+  $stage = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Path $stage | Out-Null
+  try {
+    foreach ($file in $files) {
+      if (Test-Path -LiteralPath (Join-Path $dest $file) -PathType Container) {
+        throw "Expected a file at $dest\$file."
+      }
+      $outFile = Join-Path $stage $file
+      Invoke-WebRequest -UseBasicParsing -Uri "$RawBaseUrl/pets/$petId/$file" -OutFile $outFile -TimeoutSec 120
+      if ((Get-Item -LiteralPath $outFile).Length -eq 0) {
+        throw "Empty file: $file"
+      }
+    }
+    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+    foreach ($file in $files) {
+      Move-Item -LiteralPath (Join-Path $stage $file) -Destination (Join-Path $dest $file) -Force
+    }
+  } finally {
+    Remove-Item -LiteralPath $stage -Recurse -Force
   }
 
   Write-Host "Installed Codex pet '$petId' to: $dest"
@@ -138,7 +166,7 @@ function Install-Pet {
 
 $rawBaseUrl = Get-RawBaseUrl
 $registry = Get-PetRegistry -RawBaseUrl $rawBaseUrl
-$pets = Get-Pets -Registry $registry
+$pets = @(Get-Pets -Registry $registry)
 
 if ($List) {
   Show-Pets -Pets $pets
